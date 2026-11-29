@@ -11,123 +11,157 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
       - name: Download gluten-free places from OpenStreetMap
+        timeout-minutes: 320
+        continue-on-error: true
         run: |
           python3 - <<'PY'
-          import json, os, sys, time, urllib.request, urllib.parse
+          import json, os, time, urllib.request, urllib.parse, urllib.error
 
           MIRRORS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
           START = time.time()
-          LIMIT = 270 * 60
-          FIELDS = ["::type", "::id", "::lat", "::lon", "name", "amenity", "shop", "tourism", "diet:gluten_free", "addr:street", "addr:housenumber", "addr:postcode", "addr:city", "website", "contact:website", "phone", "contact:phone"]
+          LIMIT = 300 * 60
           REST = {"restaurant": "r", "fast_food": "r", "food_court": "r", "cafe": "c", "ice_cream": "c", "bar": "b", "pub": "b", "biergarten": "b"}
           HOTEL = {"hotel", "guest_house", "hostel", "motel", "apartment", "chalet"}
           BAKERY = {"bakery", "pastry", "confectionery"}
           SHOP_YES = {"supermarket", "health_food", "organic", "convenience", "deli", "frozen_food", "farm"}
+          turn = 0
 
-          def query(bbox, timeout):
-              head = '[out:csv(' + ",".join(f if f.startswith("::") else '"' + f + '"' for f in FIELDS) + ';true;"\\t")][timeout:%d][maxsize:2000000000]' % timeout
-              area = "" if bbox is None else "(%s,%s,%s,%s)" % bbox
-              return head + ';nwr["diet:gluten_free"~"^(only|yes|limited)$"]["name"]' + area + ";out center;"
+          def query(b):
+              return '[out:json][timeout:170];nwr["diet:gluten_free"~"^(only|yes|limited)$"]["name"](%s,%s,%s,%s);out center tags;' % b
 
-          def fetch(bbox, timeout):
-              data = urllib.parse.urlencode({"data": query(bbox, timeout)}).encode()
-              for attempt in range(len(MIRRORS) * 2):
-                  url = MIRRORS[attempt % len(MIRRORS)]
+          def fetch(b):
+              global turn
+              data = urllib.parse.urlencode({"data": query(b)}).encode()
+              for k in range(len(MIRRORS)):
+                  url = MIRRORS[(turn + k) % len(MIRRORS)]
                   try:
-                      req = urllib.request.Request(url, data=data, headers={"User-Agent": "CeliacSpot/1.0 (gluten-free map)"})
-                      with urllib.request.urlopen(req, timeout=timeout + 120) as r:
-                          text = r.read().decode("utf-8")
-                      if "runtime error" in text[:3000] or "<html" in text[:200].lower():
-                          raise Exception("overpass runtime error")
-                      return text
+                      req = urllib.request.Request(url, data=data, headers={"User-Agent": "CeliacSpot/1.0 (gluten-free map; github.com/giada81x-cmd)"})
+                      with urllib.request.urlopen(req, timeout=200) as r:
+                          j = json.loads(r.read().decode("utf-8"))
+                      remark = (j.get("remark") or "").lower()
+                      if "error" in remark or "timed out" in remark or "out of memory" in remark:
+                          raise Exception("remark: " + remark[:80])
+                      if "elements" not in j:
+                          raise Exception("no elements")
+                      turn += 1
+                      return j["elements"]
+                  except urllib.error.HTTPError as e:
+                      print("  fail", url.split("/")[2], b, e.code, flush=True)
+                      time.sleep(60 if e.code == 429 else 10)
                   except Exception as e:
-                      print("  fail", url, bbox, str(e)[:120], flush=True)
-                      time.sleep(30 if "429" in str(e) else 8)
+                      print("  fail", url.split("/")[2], b, str(e)[:80], flush=True)
+                      time.sleep(10)
+              turn += 1
               return None
 
-          def category(row):
-              gf = row["diet:gluten_free"]
-              if row["amenity"] in REST: return REST[row["amenity"]]
-              if row["tourism"] in HOTEL: return "h"
-              if row["shop"] in BAKERY: return "c"
-              if row["shop"] and gf != "limited" and (gf == "only" or row["shop"] in SHOP_YES): return "s"
+          def category(t):
+              gf = t.get("diet:gluten_free", "")
+              if t.get("amenity") in REST: return REST[t["amenity"]]
+              if t.get("tourism") in HOTEL: return "h"
+              shop = t.get("shop", "")
+              if shop in BAKERY: return "c"
+              if shop and gf != "limited" and (gf == "only" or shop in SHOP_YES): return "s"
               return None
 
-          def parse(text, out):
-              lines = text.split("\n")
-              for line in lines[1:]:
-                  if not line.strip(): continue
-                  v = line.split("\t")
-                  if len(v) < len(FIELDS): v += [""] * (len(FIELDS) - len(v))
-                  row = dict(zip(FIELDS, v))
-                  try:
-                      lat, lon = round(float(row["::lat"]), 5), round(float(row["::lon"]), 5)
-                  except ValueError:
-                      continue
-                  cat = category(row)
-                  if not cat or not row["name"]: continue
-                  street = (row["addr:street"] + " " + row["addr:housenumber"]).strip()
-                  city = (row["addr:postcode"] + " " + row["addr:city"]).strip()
-                  addr = ", ".join(x for x in [street, city] if x)
-                  pid = row["::type"][:1] + row["::id"]
-                  out[pid] = [pid, row["name"], cat, row["diet:gluten_free"], lat, lon, addr, row["website"] or row["contact:website"], row["phone"] or row["contact:phone"]]
+          def convert(el):
+              t = el.get("tags", {})
+              lat = el.get("lat", (el.get("center") or {}).get("lat"))
+              lon = el.get("lon", (el.get("center") or {}).get("lon"))
+              cat = category(t)
+              if lat is None or not cat or not t.get("name"): return None
+              street = (t.get("addr:street", "") + " " + t.get("addr:housenumber", "")).strip()
+              city = (t.get("addr:postcode", "") + " " + t.get("addr:city", "")).strip()
+              addr = ", ".join(x for x in [street, city] if x)
+              pid = el["type"][:1] + str(el["id"])
+              return [pid, t["name"], cat, t.get("diet:gluten_free"), round(lat, 5), round(lon, 5), addr,
+                      t.get("website") or t.get("contact:website", ""), t.get("phone") or t.get("contact:phone", ""),
+                      t.get("email") or t.get("contact:email", "")]
+
+          cell = lambda lat, lon: (int(lat // 1), int(lon // 1))
+          old = {}
+          if os.path.exists("places.json"):
+              try:
+                  for p in json.load(open("places.json")):
+                      old.setdefault(cell(p[4], p[5]), {})[p[0]] = p
+              except Exception as e:
+                  print("old file unreadable", e)
+          print("old entries:", sum(len(v) for v in old.values()), flush=True)
+
+          found = {}
+          def done_box(b):
+              s, w, n, e = b
+              for la in range(int(s // 1), int(-(-n // 1))):
+                  for lo in range(int(w // 1), int(-(-e // 1))):
+                      bucket = old.get((la, lo))
+                      if not bucket: continue
+                      for pid in [pid for pid, p in bucket.items() if s <= p[4] < n and w <= p[5] < e]:
+                          del bucket[pid]
+
+          def save():
+              allp = dict(found)
+              for bucket in old.values():
+                  for pid, p in bucket.items():
+                      allp.setdefault(pid, p)
+              if len(allp) < 500:
+                  print("too few places, not saving", flush=True); return
+              json.dump(sorted(allp.values(), key=lambda p: p[0]), open("places.json", "w"), ensure_ascii=False, separators=(",", ":"))
+              eu = sum(1 for p in allp.values() if 34 <= p[4] <= 72 and -32 <= p[5] <= 45)
+              cats = {}
+              for p in allp.values(): cats[p[2]] = cats.get(p[2], 0) + 1
+              print("SAVED total:", len(allp), "europe:", eu, "by category:", cats, flush=True)
 
           def split(b):
               s, w, n, e = b
               ms, mw = (s + n) / 2, (w + e) / 2
               return [(s, w, ms, mw), (s, mw, ms, e), (ms, w, n, mw), (ms, mw, n, e)]
 
-          def inside(p, b):
-              return b[0] <= p[4] <= b[2] and b[1] <= p[5] <= b[3]
+          def grid(s, n, w, e, step, skip=None):
+              out = []
+              la = s
+              while la < n:
+                  lo = w
+                  while lo < e:
+                      b = (la, lo, min(la + step, n), min(lo + step, e))
+                      if not (skip and skip[0] <= b[0] and b[2] <= skip[2] and skip[1] <= b[1] and b[3] <= skip[3]):
+                          out.append(b)
+                      lo += step
+                  la += step
+              return out
 
-          old = {}
-          if os.path.exists("places.json"):
-              try:
-                  for p in json.load(open("places.json")): old[p[0]] = p
-              except Exception: pass
-          print("old entries:", len(old), flush=True)
-
-          found, failed = {}, []
-          print("trying one worldwide query ...", flush=True)
-          text = fetch(None, 1700)
-          if text and text.count("\n") > 1000:
-              parse(text, found)
-              print("worldwide ok:", len(found), flush=True)
-          else:
-              REGIONS = [(34, -32, 72, 45), (-35, -20, 34, 55), (5, 45, 56, 100), (-12, 100, 56, 150), (15, -170, 72, -50), (-57, -120, 15, -30), (-50, 110, -10, 180), (-50, -180, 72, -170), (56, 45, 82, 180), (-35, 55, 5, 100), (-10, 150, 56, 180)]
-              queue = [(b, 0) for b in REGIONS]
-              while queue:
-                  b, depth = queue.pop(0)
-                  if time.time() - START > LIMIT:
-                      failed.append(b); continue
-                  text = fetch(b, 900)
-                  if text is not None:
-                      n = len(found); parse(text, found)
-                      print("ok", b, "+", len(found) - n, "total", len(found), flush=True)
-                  elif depth < 4:
-                      queue = [(x, depth + 1) for x in split(b)] + queue
-                  else:
-                      failed.append(b)
-              for p in old.values():
-                  if p[0] not in found and any(inside(p, b) for b in failed): found[p[0]] = p
-          print("failed areas:", len(failed), "final:", len(found), flush=True)
-          if len(found) < 500:
-              sys.exit("too few places, keeping old file")
-          cats = {}
-          for p in found.values(): cats[p[2]] = cats.get(p[2], 0) + 1
-          print("by category:", cats, flush=True)
-          eu = sum(1 for p in found.values() if 34 <= p[4] <= 72 and -32 <= p[5] <= 45)
-          print("europe:", eu, flush=True)
-          json.dump(sorted(found.values(), key=lambda p: p[0]), open("places.json", "w"), ensure_ascii=False, separators=(",", ":"))
+          EUROPE = (34, -32, 72, 46)
+          queue = [(b, 0) for b in grid(34, 72, -32, 46, 4)] + [(b, 0) for b in grid(-58, 82, -180, 180, 10, EUROPE)]
+          print("tiles:", len(queue), flush=True)
+          last_save, failed = time.time(), 0
+          while queue:
+              if time.time() - START > LIMIT:
+                  print("time limit reached, remaining tiles keep old data:", len(queue), flush=True); break
+              b, depth = queue.pop(0)
+              els = fetch(b)
+              if els is None:
+                  if depth < 3: queue = [(x, depth + 1) for x in split(b)] + queue
+                  else: failed += 1
+                  continue
+              n0 = len(found)
+              for el in els:
+                  p = convert(el)
+                  if p: found[p[0]] = p
+              done_box(b)
+              if len(found) > n0: print("ok", b, "+", len(found) - n0, "total", len(found), flush=True)
+              time.sleep(1)
+              if time.time() - last_save > 600:
+                  save(); last_save = time.time()
+          print("failed tiles:", failed, flush=True)
+          save()
 
           PY
 
       - name: Save
+        if: always()
         run: |
           git config user.name "celiacspot-bot"
           git config user.email "bot@users.noreply.github.com"

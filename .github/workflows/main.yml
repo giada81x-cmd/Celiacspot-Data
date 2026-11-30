@@ -82,6 +82,89 @@ jobs:
                       t.get("website") or t.get("contact:website", ""), t.get("phone") or t.get("contact:phone", ""),
                       t.get("email") or t.get("contact:email", "")]
 
+
+          QL_ENDPOINTS = ["https://qlever.dev/api/osm-planet", "https://qlever.cs.uni-freiburg.de/api/osm-planet"]
+          QL_QUERY = """PREFIX osmkey: <https://www.openstreetmap.org/wiki/Key:>
+          PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+          PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+          SELECT ?o ?name ?gf ?amenity ?shop ?tourism ?street ?hn ?pc ?city ?web ?web2 ?phone ?phone2 ?email ?email2 ?c WHERE {
+            VALUES ?gf { "only" "yes" "limited" }
+            ?o osmkey:diet:gluten_free ?gf .
+            ?o osmkey:name ?name .
+            ?o geo:hasGeometry/geo:asWKT ?g .
+            OPTIONAL { ?o osmkey:amenity ?amenity }
+            OPTIONAL { ?o osmkey:shop ?shop }
+            OPTIONAL { ?o osmkey:tourism ?tourism }
+            OPTIONAL { ?o osmkey:addr:street ?street }
+            OPTIONAL { ?o osmkey:addr:housenumber ?hn }
+            OPTIONAL { ?o osmkey:addr:postcode ?pc }
+            OPTIONAL { ?o osmkey:addr:city ?city }
+            OPTIONAL { ?o osmkey:website ?web }
+            OPTIONAL { ?o osmkey:contact:website ?web2 }
+            OPTIONAL { ?o osmkey:phone ?phone }
+            OPTIONAL { ?o osmkey:contact:phone ?phone2 }
+            OPTIONAL { ?o osmkey:email ?email }
+            OPTIONAL { ?o osmkey:contact:email ?email2 }
+            BIND(geof:centroid(?g) AS ?c)
+          }"""
+
+          def qlever():
+              data = urllib.parse.urlencode({"query": QL_QUERY}).encode()
+              for url in QL_ENDPOINTS:
+                  for attempt in range(2):
+                      try:
+                          req = urllib.request.Request(url, data=data, headers={"Accept": "application/sparql-results+json", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "CeliacSpot/1.0 (gluten-free map; github.com/giada81x-cmd)"})
+                          with urllib.request.urlopen(req, timeout=900) as r:
+                              j = json.loads(r.read().decode("utf-8"))
+                          rows = j["results"]["bindings"]
+                          print("qlever ok", url, "rows:", len(rows), flush=True)
+                          return rows
+                      except urllib.error.HTTPError as e:
+                          body = e.read().decode("utf-8", "ignore")[:600]
+                          print("qlever fail", url, e.code, body, flush=True)
+                      except Exception as e:
+                          print("qlever fail", url, str(e)[:300], flush=True)
+                      time.sleep(20)
+              return None
+
+          def from_qlever(rows):
+              out = {}
+              v = lambda b, k: (b.get(k) or {}).get("value", "")
+              for b in rows:
+                  iri = v(b, "o")
+                  parts = iri.rstrip("/").split("/")
+                  if len(parts) < 2 or parts[-2] not in ("node", "way", "relation"): continue
+                  pid = parts[-2][:1] + parts[-1]
+                  wkt = v(b, "c")
+                  try:
+                      inner = wkt[wkt.index("(") + 1:wkt.rindex(")")].replace("(", "").replace(")", "").strip().split()
+                      lon, lat = float(inner[0]), float(inner[1])
+                  except Exception:
+                      continue
+                  tags = {"diet:gluten_free": v(b, "gf"), "amenity": v(b, "amenity"), "shop": v(b, "shop"), "tourism": v(b, "tourism"), "name": v(b, "name")}
+                  cat = category(tags)
+                  if not cat or not tags["name"]: continue
+                  street = (v(b, "street") + " " + v(b, "hn")).strip()
+                  city = (v(b, "pc") + " " + v(b, "city")).strip()
+                  addr = ", ".join(x for x in [street, city] if x)
+                  out[pid] = [pid, tags["name"], cat, tags["diet:gluten_free"], round(lat, 5), round(lon, 5), addr,
+                              v(b, "web") or v(b, "web2"), v(b, "phone") or v(b, "phone2"), v(b, "email") or v(b, "email2")]
+              return out
+
+          print("trying QLever (whole planet in one query) ...", flush=True)
+          rows = qlever()
+          if rows is not None:
+              found_q = from_qlever(rows)
+              eu = sum(1 for p in found_q.values() if 34 <= p[4] <= 72 and -32 <= p[5] <= 46)
+              cats = {}
+              for p in found_q.values(): cats[p[2]] = cats.get(p[2], 0) + 1
+              print("QLever places:", len(found_q), "europe:", eu, "by category:", cats, flush=True)
+              if len(found_q) >= 1000 and eu >= 200:
+                  json.dump(sorted(found_q.values(), key=lambda p: p[0]), open("places.json", "w"), ensure_ascii=False, separators=(",", ":"))
+                  print("SAVED from QLever. Done.", flush=True)
+                  raise SystemExit(0)
+              print("QLever result too small, falling back to Overpass tiles", flush=True)
+
           cell = lambda lat, lon: (int(lat // 1), int(lon // 1))
           old = {}
           if os.path.exists("places.json"):
